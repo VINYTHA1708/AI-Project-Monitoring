@@ -492,7 +492,7 @@ Always inspect the output before considering any data modification.
 | Integration                  | Development/Test Mode                      | Live Requirements                                                                                                          | Fallback Behavior                                              |
 | ---------------------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | Email and OTP                | Mocked using `FakeSMTP` in automated tests | Valid SMTP credentials and application password                                                                            | Raises a sanitized email service error                         |
-| GitHub REST API              | Mocked JSON fixtures in unit tests         | Public repositories can be accessed without credentials; private repositories and heavier usage may require `GITHUB_TOKEN` | Handles API rate limits gracefully                             |
+| GitHub REST API              | Mocked JSON fixtures in unit tests         | Public repositories can be accessed without credentials; private repositories and heavier usage may require `GITHUB_TOKEN` | Surfaces API access and rate-limit errors; does not show synthetic statistics |
 | LLM Synthesis                | Mocked using `MockLLMProvider`             | Groq or Gemini API key                                                                                                     | Returns a configuration-related service error when unavailable |
 | n8n Submission Notifications | Mocked webhook transport in backend tests  | Configured submission webhook and email workflow                                                                           | Notification failure is handled as a best-effort operation     |
 | n8n Marks Notifications      | Mocked webhook transport in backend tests  | Configured marks-update webhook and email workflow                                                                         | Notification failure does not undo the database update         |
@@ -522,6 +522,11 @@ GITHUB_TOKEN=your_github_personal_access_token
 ```
 
 Use an appropriately scoped token and keep it private.
+
+GitHub analysis follows pagination for the repository's default-branch commit
+history. Commit and contributor statistics are shown only from a successfully
+retrieved analysis; missing snapshots, empty repositories, and API errors have
+separate dashboard states.
 
 ---
 

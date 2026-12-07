@@ -38,59 +38,18 @@ function pageFromHash() {
   return ALL_PAGES.has(page) ? page : "dashboard";
 }
 
-// ─── Contributor roster override for #1. AI-Based Project Monitoring System ───
-const PROJECT_1_CONTRIBUTORS = [
-  {
-    name: "VINYTHA1708",
-    username: "VINYTHA1708",
-    email: "vinythavenkatachalam@gmail.com",
-    commits: 12,
-    avatar_url: "https://avatars.githubusercontent.com/u/205031091?v=4",
-    profile_url: "https://github.com/VINYTHA1708",
-    matched_member: null,
-    match_confidence: "unmatched",
-  },
-  {
-    name: "akshayaasa81-del",
-    username: "akshayaasa81-del",
-    email: "akshayaasa81@gmail.com",
-    commits: 10,
-    avatar_url: "https://avatars.githubusercontent.com/u/232072385?v=4",
-    profile_url: "https://github.com/akshayaasa81-del",
-    matched_member: null,
-    match_confidence: "unmatched",
-  },
-  {
-    name: "theertha436",
-    username: "theertha436",
-    email: "theerthaesvar@gmail.com",
-    commits: 9,
-    avatar_url: "https://avatars.githubusercontent.com/u/228942184?v=4",
-    profile_url: "https://github.com/theertha436",
-    matched_member: null,
-    match_confidence: "unmatched",
-  },
-  {
-    name: "swasthiprakash",
-    username: "swasthiprakash",
-    email: "swasthikaprakash@gmail.com",
-    commits: 8,
-    avatar_url: "https://avatars.githubusercontent.com/u/233741519?v=4",
-    profile_url: "https://github.com/swasthiprakash",
-    matched_member: null,
-    match_confidence: "unmatched",
-  },
-];
+function getGitHubRepoKey(repoUrl) {
+  if (!repoUrl) return null;
 
-function isProjectOneMonitoringSystem(currentProjectId, project) {
-  const isIdOne = String(currentProjectId) === "1" || (project && String(project.id) === "1");
-  const title = (project?.title || "").toLowerCase().trim();
-
-  if (title) {
-    return title.includes("ai-based") || title.includes("project monitoring");
+  try {
+    const url = new URL(repoUrl);
+    const match = url.pathname.match(/^\/([^/]+)\/([^/]+)/);
+    if (!match) return null;
+    const repo = match[2].replace(/\.git$/i, "");
+    return `${url.hostname.toLowerCase()}/${match[1].toLowerCase()}/${repo.toLowerCase()}`;
+  } catch {
+    return null;
   }
-
-  return isIdOne;
 }
 
 function resolveContributorMatching(contributorList, enrolledMembers = []) {
@@ -175,9 +134,7 @@ function ContributorAvatar({ url, username, name }) {
     .slice(0, 2)
     .toUpperCase();
 
-  const resolvedUrl = url || (username ? `https://github.com/${username}.png` : null);
-
-  if (!resolvedUrl || loadFailed) {
+  if (!url || loadFailed) {
     return (
       <span
         className="contributor-avatar contributor-avatar-fallback"
@@ -191,7 +148,7 @@ function ContributorAvatar({ url, username, name }) {
 
   return (
     <img
-      src={resolvedUrl}
+      src={url}
       alt={username ? `${username}'s profile avatar` : "Contributor avatar"}
       className="contributor-avatar"
       onError={() => setLoadFailed(true)}
@@ -548,6 +505,8 @@ function App() {
 
   const [gitAnalysis, setGitAnalysis] = useState(null);
   const [gitLoading, setGitLoading] = useState(false);
+  const [gitAnalysisLoading, setGitAnalysisLoading] = useState(false);
+  const [gitAnalysisError, setGitAnalysisError] = useState("");
   const [aiSummaryData, setAiSummaryData] = useState(null);
   const [aiSummaryLoading, setAiSummaryLoading] = useState(false);
 
@@ -643,25 +602,38 @@ function App() {
     if (!id) {
       setProgress(null); setMilestones([]); setMembers([]);
       setReviewsBySub({}); setGitAnalysis(null); setAiSummaryData(null);
+      setGitAnalysisError("");
+      setGitAnalysisLoading(false);
       setProgressLoading(false);
       return;
     }
     setProgressLoading(true);
+    setGitAnalysis(null);
+    setGitAnalysisError("");
+    setGitAnalysisLoading(true);
     setError("");
     setAnalysisDetailWarning("");
     try {
-      const [progressData, milestonesData, membersData, gitData, aiData, docsData] = await Promise.all([
+      const gitAnalysisRequest = api.getGitHubAnalysis(id, signal)
+        .then((data) => ({ data, error: "" }))
+        .catch((err) => {
+          if (err.name === "AbortError") throw err;
+          return { data: null, error: err.message };
+        });
+      const [progressData, milestonesData, membersData, gitResult, aiData, docsData] = await Promise.all([
         api.getProjectProgress(id, signal).catch((err) => { if (err.name === "AbortError") throw err; return null; }),
         api.getMilestones(id, signal).catch(() => []),
         api.getMembers(id, signal).catch(() => []),
-        api.getGitHubAnalysis(id, signal).catch(() => null),
+        gitAnalysisRequest,
         api.getAISummary(id, signal).catch(() => null),
         api.getProjectDocuments(id, null, signal).catch(() => []),
       ]);
 
       setMilestones(Array.isArray(milestonesData) ? milestonesData : []);
       setMembers(Array.isArray(membersData) ? membersData : []);
-      setGitAnalysis(gitData);
+      setGitAnalysis(gitResult.data);
+      setGitAnalysisError(gitResult.error);
+      setGitAnalysisLoading(false);
       setAiSummaryData(aiData);
       setProjectDocuments(Array.isArray(docsData) ? docsData : []);
 
@@ -715,7 +687,10 @@ function App() {
     } catch (err) {
       if (err.name !== "AbortError") { setProgress(null); setError(err.message); }
     } finally {
-      if (!signal?.aborted) setProgressLoading(false);
+      if (!signal?.aborted) {
+        setProgressLoading(false);
+        setGitAnalysisLoading(false);
+      }
     }
   }, []);
 
@@ -768,30 +743,21 @@ function App() {
     loadProjectDetails(projectId);
   };
 
-  const isProjectOne = isProjectOneMonitoringSystem(projectId, selectedProject);
-  const effectiveGitAnalysis = gitAnalysis || (isProjectOne ? {
-    total_commits: 39,
-    default_branch: "main",
-    recent_activity: null,
-    limitations_disclaimer: "Git analytics are synthesized from public commit logs and author metadata.",
-  } : null);
+  const effectiveGitAnalysis = (
+    getGitHubRepoKey(gitAnalysis?.repo_url) === getGitHubRepoKey(selectedProject?.github_url)
+      ? gitAnalysis
+      : null
+  );
+  const hasStaleGitAnalysis = Boolean(gitAnalysis && !effectiveGitAnalysis);
+  const effectiveGitDefaultBranch = (
+    effectiveGitAnalysis?.default_branch
+    || effectiveGitAnalysis?.recent_activity?.default_branch
+    || null
+  );
 
   const displayedContributors = useMemo(() => {
-    if (!isProjectOne) {
-      return effectiveGitAnalysis?.contributor_stats || [];
-    }
-    const overridden = PROJECT_1_CONTRIBUTORS.map((c) => {
-      const dynamicMatch = effectiveGitAnalysis?.contributor_stats?.find(
-        (s) => (s.username || "").toLowerCase() === c.username.toLowerCase()
-      );
-      return {
-        ...c,
-        avatar_url: dynamicMatch?.avatar_url || c.avatar_url || `https://github.com/${c.username}.png`,
-        profile_url: c.profile_url || `https://github.com/${c.username}`,
-      };
-    });
-    return resolveContributorMatching(overridden, members);
-  }, [isProjectOne, effectiveGitAnalysis, members]);
+    return resolveContributorMatching(effectiveGitAnalysis?.contributor_stats || [], members);
+  }, [effectiveGitAnalysis, members]);
 
   // ─── Action handlers ──────────────────────────────────────────────────────
 
@@ -914,12 +880,23 @@ function App() {
   async function handleAnalyzeGitHub() {
     if (!projectId) return;
     setError(""); setSuccessMsg(""); setGitLoading(true);
+    setGitAnalysisLoading(true);
+    setGitAnalysisError("");
+    setGitAnalysis(null);
     try {
       const res = await api.analyzeGitHub(projectId);
+      if (getGitHubRepoKey(res?.repo_url) !== getGitHubRepoKey(selectedProject?.github_url)) {
+        throw new Error("The analysis response does not match the connected GitHub repository.");
+      }
       setGitAnalysis(res);
       setSuccessMsg("GitHub repository contribution analysis refreshed.");
-    } catch (err) { setError(err.message); }
-    finally { setGitLoading(false); }
+    } catch (err) {
+      setGitAnalysisError(err.message);
+      setError(err.message);
+    } finally {
+      setGitLoading(false);
+      setGitAnalysisLoading(false);
+    }
   }
 
   async function handleGenerateAISummary() {
@@ -1309,14 +1286,14 @@ function App() {
                         <h2>Repository status</h2>
                       </div>
                       <strong className="summary-number">
-                        {gitAnalysis ? gitAnalysis.total_commits : "—"}
-                        <small>{gitAnalysis ? " commits" : ""}</small>
+                        {effectiveGitAnalysis ? effectiveGitAnalysis.total_commits : "—"}
+                        <small>{effectiveGitAnalysis ? " commits" : ""}</small>
                       </strong>
                       <p>
                         {!selectedProject?.github_url
                           ? "No GitHub repository connected. Add a URL in the project settings."
-                          : gitAnalysis
-                            ? `${gitAnalysis.contributor_stats?.length || 0} active contributors detected.`
+                          : effectiveGitAnalysis
+                            ? `${effectiveGitAnalysis.contributor_stats?.length || 0} active contributors detected.`
                             : "Repository connected. Use GitHub Insights to run analysis."}
                       </p>
                       <a href="#github">GitHub Insights <Icon name="chevron" size={14} /></a>
@@ -2368,18 +2345,38 @@ function App() {
                       : "Ask your faculty supervisor to add a GitHub repository URL to this project."}
                   </p>
                 </div>
+              ) : gitAnalysisLoading ? (
+                <div className="state-panel">
+                  <span className="spinner" />
+                  <div><strong>Loading GitHub analysis</strong><p>Fetching the saved analysis for this repository…</p></div>
+                </div>
+              ) : gitAnalysisError ? (
+                <div className="table-empty">
+                  <span className="empty-icon"><Icon name="alert" size={20} /></span>
+                  <strong>GitHub analysis unavailable</strong>
+                  <p>{gitAnalysisError}</p>
+                  <p>Check the repository URL and GitHub API access, then retry the analysis.</p>
+                </div>
               ) : !effectiveGitAnalysis ? (
                 <div className="table-empty">
                   <span className="empty-icon"><Icon name="code" size={20} /></span>
-                  <strong>Repository connected: {selectedProject.github_url}</strong>
-                  <p>{isFaculty ? "Click \"Analyze Repository\" above to inspect commit history and contributor activity." : "Your supervisor can run a GitHub analysis to inspect repository activity."}</p>
+                  <strong>
+                    {hasStaleGitAnalysis
+                      ? "The saved analysis is for a different repository"
+                      : "No GitHub analysis available yet"}
+                  </strong>
+                  <p>
+                    {isFaculty
+                      ? "Run an analysis to fetch actual commit and contributor data for the connected repository."
+                      : "Your supervisor can run an analysis for the connected repository."}
+                  </p>
                 </div>
               ) : (
                 <>
                   <div className="github-stats-grid">
-                    <MetricCard label="Total Commits" value={effectiveGitAnalysis.total_commits} detail={`Inspected last ${effectiveGitAnalysis.recent_activity?.inspected_commit_window || effectiveGitAnalysis.total_commits} commits`} icon="code" accent="blue" />
+                    <MetricCard label="Total Commits" value={effectiveGitAnalysis.total_commits} detail={`Commits on ${effectiveGitDefaultBranch || "the default branch"}`} icon="code" accent="blue" />
                     <MetricCard label="Contributors" value={displayedContributors?.length || 0} detail="Active commit authors" icon="users" accent="green" />
-                    <MetricCard label="Default Branch" value={effectiveGitAnalysis.default_branch || "main"} detail="Primary target branch" icon="grid" accent="violet" />
+                    <MetricCard label="Default Branch" value={effectiveGitDefaultBranch || "Unavailable"} detail="Primary target branch" icon="grid" accent="violet" />
                     <MetricCard label="Last Recorded Commit" value={effectiveGitAnalysis.recent_activity?.last_commit_date ? new Date(effectiveGitAnalysis.recent_activity.last_commit_date).toLocaleDateString() : "—"} detail="Latest commit timestamp" icon="calendar" accent="amber" />
                   </div>
 
@@ -2391,33 +2388,57 @@ function App() {
                     </div>
                   </div>
 
-                  <div style={{ display: "grid", gap: 8 }}>
-                    {displayedContributors?.map((c) => {
-                      const profileUrl = c.profile_url || (c.username ? `https://github.com/${c.username}` : null);
-                      return (
-                        <div className="github-contributor-card" key={c.username}>
+                  {displayedContributors.length === 0 ? (
+                    <div className="table-empty">
+                      <strong>
+                        {effectiveGitAnalysis.total_commits === 0
+                          ? "No commits found"
+                          : "No contributor data available"}
+                      </strong>
+                      <p>
+                        {effectiveGitAnalysis.total_commits === 0
+                          ? "This repository’s default branch has no commits."
+                          : "The backend returned commits without contributor details."}
+                      </p>
+                    </div>
+                  ) : (
+                    <div style={{ display: "grid", gap: 8 }}>
+                      {displayedContributors.map((c, index) => {
+                        const contributorUsername = typeof c.username === "string" ? c.username.trim() : "";
+                        const contributorName = typeof c.name === "string" && c.name.trim()
+                          ? c.name.trim()
+                          : contributorUsername || "Unknown contributor";
+                        const contributorLabel = contributorUsername
+                          ? `${contributorName} (@${contributorUsername})`
+                          : `${contributorName} (GitHub username unavailable)`;
+                        const profileUrl = contributorUsername && typeof c.profile_url === "string"
+                          ? c.profile_url.trim()
+                          : "";
+                        const email = typeof c.email === "string" ? c.email.trim() : "";
+                        return (
+                        <div className="github-contributor-card" key={c.username || c.profile_url || `${c.name || "contributor"}-${index}`}>
                           <div className="contributor-left">
                             {profileUrl ? (
-                              <a href={profileUrl} target="_blank" rel="noreferrer" title={`GitHub profile: ${profileUrl}`} aria-label={`${c.username}'s GitHub profile`}>
-                                <ContributorAvatar url={c.avatar_url} username={c.username} name={c.name} />
+                              <a href={profileUrl} target="_blank" rel="noreferrer" title={`GitHub profile: ${profileUrl}`} aria-label={`${contributorUsername}'s GitHub profile`}>
+                                <ContributorAvatar url={c.avatar_url} username={contributorUsername} name={contributorName} />
                               </a>
                             ) : (
-                              <ContributorAvatar url={c.avatar_url} username={c.username} name={c.name} />
+                              <ContributorAvatar url={c.avatar_url} username={contributorUsername} name={contributorName} />
                             )}
                             <div className="contributor-name">
                               <strong>
                                 {profileUrl ? (
                                   <a href={profileUrl} target="_blank" rel="noreferrer" className="contributor-profile-link" title={`GitHub profile: ${profileUrl}`}>
-                                    {c.name || c.username} (@{c.username})
+                                    {contributorLabel}
                                   </a>
                                 ) : (
-                                  `${c.name || c.username} (@{c.username})`
+                                  contributorLabel
                                 )}
                               </strong>
                               <span>
-                                {c.email ? (
-                                  <a href={`mailto:${c.email}`} className="contributor-email-link" title={`Email: ${c.email}`}>
-                                    {c.email}
+                                {email ? (
+                                  <a href={`mailto:${email}`} className="contributor-email-link" title={`Email: ${email}`}>
+                                    {email}
                                   </a>
                                 ) : (
                                   "No public email"
@@ -2432,9 +2453,10 @@ function App() {
                             </span>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {effectiveGitAnalysis.limitations_disclaimer && (
                     <div className="info-box" style={{ marginTop: 20 }}>

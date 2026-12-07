@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
+from urllib.error import HTTPError
 
 from app.api_reviews import (
     ReviewCreate,
@@ -15,6 +16,7 @@ from app.api_reviews import (
     update_review,
 )
 from app.api_github import (
+    GitHubAnalysisResponse,
     analyze_github_repository,
     get_github_analysis,
 )
@@ -43,6 +45,9 @@ from app.provision_faculty import (
 from app.services.github_service import (
     parse_github_url,
     fetch_github_contributions,
+    fetch_github_default_branch,
+    _github_request,
+    GitHubEmptyRepositoryError,
     GitHubServiceError,
 )
 from app.services.llm_summary_service import (
@@ -232,6 +237,26 @@ def test_parse_github_url():
         parse_github_url("not-a-url")
 
 
+@pytest.mark.parametrize("branch", ["main", "master", "release/2026"])
+def test_fetch_github_default_branch_uses_repository_metadata(monkeypatch, branch):
+    monkeypatch.setattr(
+        "app.services.github_service._github_request",
+        lambda endpoint, token=None: {"default_branch": branch},
+    )
+
+    assert fetch_github_default_branch("https://github.com/org/repo-demo") == branch
+
+
+@pytest.mark.parametrize("repo_data", [{}, {"default_branch": ""}, {"default_branch": None}])
+def test_fetch_github_default_branch_reports_missing_metadata(monkeypatch, repo_data):
+    monkeypatch.setattr(
+        "app.services.github_service._github_request",
+        lambda endpoint, token=None: repo_data,
+    )
+
+    assert fetch_github_default_branch("https://github.com/org/repo-demo") is None
+
+
 def test_fetch_github_contributions_with_mock(monkeypatch):
     fake_repo_data = {"default_branch": "develop"}
     fake_commits = [
@@ -282,6 +307,145 @@ def test_fetch_github_contributions_with_mock(monkeypatch):
     assert bob_stat["match_confidence"] == "unmatched"
 
 
+def test_fetch_github_contributions_paginates_all_commits(monkeypatch):
+    def make_commit(index):
+        return {
+            "author": {
+                "login": "api_contributor",
+                "avatar_url": "https://avatars.example/api-contributor",
+                "html_url": "https://github.com/api_contributor",
+            },
+            "commit": {
+                "author": {
+                    "name": "API Contributor",
+                    "email": "contributor@example.test",
+                    "date": f"2026-10-{(index % 28) + 1:02d}T12:00:00Z",
+                }
+            },
+        }
+
+    pages = {
+        1: [make_commit(index) for index in range(100)],
+        2: [make_commit(index) for index in range(100, 200)],
+        3: [make_commit(index) for index in range(200, 205)],
+    }
+    requested_pages = []
+
+    def fake_github_request(endpoint, token=None):
+        if "/commits?" not in endpoint:
+            return {"default_branch": "develop"}
+        page = int(endpoint.rsplit("page=", 1)[1])
+        requested_pages.append(page)
+        return pages[page]
+
+    monkeypatch.setattr("app.services.github_service._github_request", fake_github_request)
+
+    result = fetch_github_contributions("https://github.com/org/repo")
+
+    assert requested_pages == [1, 2, 3]
+    assert result["total_commits"] == 205
+    assert result["recent_activity"]["inspected_commit_window"] == 205
+    assert result["recent_activity"]["default_branch"] == "develop"
+    assert result["contributor_stats"] == [
+        {
+            "username": "api_contributor",
+            "name": "API Contributor",
+            "email": "contributor@example.test",
+            "commits": 205,
+            "avatar_url": "https://avatars.example/api-contributor",
+            "profile_url": "https://github.com/api_contributor",
+            "matched_member": None,
+            "match_confidence": "unmatched",
+        }
+    ]
+
+
+def test_fetch_github_contributions_treats_empty_repository_as_zero_commits(monkeypatch):
+    def fake_github_request(endpoint, token=None):
+        if "/commits?" in endpoint:
+            raise GitHubEmptyRepositoryError("Repository contains no commits.")
+        return {"default_branch": "main"}
+
+    monkeypatch.setattr("app.services.github_service._github_request", fake_github_request)
+
+    result = fetch_github_contributions("https://github.com/org/empty")
+
+    assert result["total_commits"] == 0
+    assert result["contributor_stats"] == []
+    assert result["recent_activity"] == {
+        "last_commit_date": None,
+        "inspected_commit_window": 0,
+        "default_branch": "main",
+    }
+
+
+def test_github_request_surfaces_rate_limit_and_empty_repository(monkeypatch):
+    def rate_limited(*args, **kwargs):
+        raise HTTPError("https://api.github.com/repos/org/repo", 429, "Too Many Requests", {}, None)
+
+    monkeypatch.setattr("app.services.github_service.urlopen", rate_limited)
+    with pytest.raises(GitHubServiceError, match="rate limit"):
+        _github_request("/repos/org/repo")
+
+    def empty_repository(*args, **kwargs):
+        raise HTTPError(
+            "https://api.github.com/repos/org/empty/commits",
+            409,
+            "Conflict",
+            {},
+            None,
+        )
+
+    monkeypatch.setattr("app.services.github_service.urlopen", empty_repository)
+    with pytest.raises(GitHubEmptyRepositoryError, match="no commits"):
+        _github_request("/repos/org/empty/commits?per_page=100&page=1")
+
+
+def test_fetch_github_contributions_rejects_malformed_commit_payload(monkeypatch):
+    def fake_github_request(endpoint, token=None):
+        if "/commits?" in endpoint:
+            return {"message": "unexpected response"}
+        return {"default_branch": "main"}
+
+    monkeypatch.setattr("app.services.github_service._github_request", fake_github_request)
+
+    with pytest.raises(GitHubServiceError, match="invalid commit list"):
+        fetch_github_contributions("https://github.com/org/repo")
+
+
+def test_fetch_github_contributions_does_not_invent_missing_github_identity(monkeypatch):
+    def fake_github_request(endpoint, token=None):
+        if "/commits?" in endpoint:
+            return [{
+                "sha": "anonymous-commit",
+                "author": None,
+                "commit": {
+                    "author": {
+                        "name": "Commit Author",
+                        "email": "",
+                        "date": "2026-10-10T12:00:00Z",
+                    }
+                },
+            }]
+        return {"default_branch": "main"}
+
+    monkeypatch.setattr("app.services.github_service._github_request", fake_github_request)
+
+    result = fetch_github_contributions("https://github.com/org/repo-demo")
+
+    assert result["total_commits"] == 1
+    assert result["contributor_stats"] == [{
+        "username": "",
+        "name": "Commit Author",
+        "email": "",
+        "commits": 1,
+        "avatar_url": "",
+        "profile_url": "",
+        "matched_member": None,
+        "match_confidence": "unmatched",
+    }]
+
+
 def test_trigger_project_github_analysis_persists_snapshot(test_db, monkeypatch):
     session, _faculty, _student, project, _submission = test_db
 
@@ -290,8 +454,20 @@ def test_trigger_project_github_analysis_persists_snapshot(test_db, monkeypatch)
         "repo_name": "org/repo-demo",
         "default_branch": "main",
         "total_commits": 12,
-        "contributor_stats": [{"username": "alice", "commits": 12, "match_confidence": "verified"}],
-        "recent_activity": {"last_commit_date": "2026-10-10T12:00:00Z", "inspected_commit_window": 12},
+        "contributor_stats": [{
+            "username": "alice",
+            "name": "Alice",
+            "email": "",
+            "commits": 12,
+            "avatar_url": "",
+            "profile_url": "https://github.com/alice",
+            "match_confidence": "verified",
+        }],
+        "recent_activity": {
+            "last_commit_date": "2026-10-10T12:00:00Z",
+            "inspected_commit_window": 12,
+            "default_branch": "main",
+        },
         "limitations_disclaimer": "Advisory only.",
     }
     monkeypatch.setattr(
@@ -310,6 +486,59 @@ def test_trigger_project_github_analysis_persists_snapshot(test_db, monkeypatch)
     fetched = get_github_analysis(project_id=project.id, db=session)
     assert fetched is not None
     assert fetched.total_commits == 12
+    assert fetched.recent_activity["default_branch"] == "main"
+    response = GitHubAnalysisResponse.model_validate(fetched)
+    assert response.default_branch == "main"
+
+
+def test_get_github_analysis_backfills_default_branch_for_legacy_snapshot(test_db, monkeypatch):
+    session, _faculty, _student, project, _submission = test_db
+    snapshot = GitHubAnalysisSnapshot(
+        project_id=project.id,
+        repo_url=project.github_url,
+        total_commits=1,
+        contributor_stats=[],
+        recent_activity={"last_commit_date": None},
+        limitations_disclaimer="Advisory only.",
+        analyzed_at=datetime.now(timezone.utc),
+    )
+    session.add(snapshot)
+    session.commit()
+    monkeypatch.setattr(
+        "app.api_github.fetch_github_default_branch",
+        lambda repo_url: "master",
+    )
+
+    fetched = get_github_analysis(project_id=project.id, db=session)
+
+    assert fetched.default_branch == "master"
+    assert GitHubAnalysisResponse.model_validate(fetched).default_branch == "master"
+    assert fetched.recent_activity == {"last_commit_date": None}
+
+
+def test_get_github_analysis_surfaces_default_branch_api_failure(test_db, monkeypatch):
+    session, _faculty, _student, project, _submission = test_db
+    snapshot = GitHubAnalysisSnapshot(
+        project_id=project.id,
+        repo_url=project.github_url,
+        total_commits=1,
+        contributor_stats=[],
+        recent_activity={},
+        limitations_disclaimer="Advisory only.",
+        analyzed_at=datetime.now(timezone.utc),
+    )
+    session.add(snapshot)
+    session.commit()
+
+    def fail_fetch(_repo_url):
+        raise GitHubServiceError("GitHub API rate limit exceeded.")
+
+    monkeypatch.setattr("app.api_github.fetch_github_default_branch", fail_fetch)
+    with pytest.raises(HTTPException) as exc_info:
+        get_github_analysis(project_id=project.id, db=session)
+
+    assert exc_info.value.status_code == 502
+    assert "rate limit" in exc_info.value.detail.lower()
 
 
 # ==========================================
